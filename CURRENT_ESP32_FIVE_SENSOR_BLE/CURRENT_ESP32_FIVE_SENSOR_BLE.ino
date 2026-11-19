@@ -1,11 +1,11 @@
-// Original ESP32 with GPIO34 ADC input; select your actual board in Arduino IDE.
-// 3.3V -> 50k resistor -> GPIO34 -> flex sensor -> GND.
+// Original ESP32: GPIO39, 34, 35, 32, 33 in sensor order.
+// EACH sensor: 3.3V -> 50k resistor -> GPIO junction -> flex sensor -> GND.
 #include <BLEDevice.h>
 #include <BLEServer.h>
 #include <BLE2902.h>
 #include <atomic>
 
-constexpr int FLEX_PIN = 34;
+constexpr int FLEX_PINS[] = {39, 34, 35, 32, 33};
 const char *SERVICE_UUID = "732a1000-41c2-4d85-9ad5-28c06f28e391";
 const char *ADC_UUID = "732a1001-41c2-4d85-9ad5-28c06f28e391";
 std::atomic<bool> connected(false);
@@ -22,9 +22,12 @@ class ConnectionEvents : public BLEServerCallbacks {
 
 void setup() {
   Serial.begin(115200);
-  pinMode(FLEX_PIN, INPUT);
+  for (int pin : FLEX_PINS) {
+    pinMode(pin, INPUT);
+    analogSetPinAttenuation(pin, ADC_11db);
+  }
   analogReadResolution(12);
-  BLEDevice::init("FlexSensor");
+  BLEDevice::init("FlexFive");
   BLEServer *server = BLEDevice::createServer();
   server->setCallbacks(new ConnectionEvents());
   BLEService *service = server->createService(SERVICE_UUID);
@@ -43,16 +46,17 @@ void loop() {
     delay(300);
     BLEDevice::startAdvertising();
   }
-  int raw = analogRead(FLEX_PIN);
-  // One complete ASCII ADC reading per notification (at most four bytes).
-  char payload[8];
-  snprintf(payload, sizeof(payload), "%d", raw);
-  adcCharacteristic->setValue((uint8_t *)payload, strlen(payload));
+  // Five raw uint16 little-endian ADC values: 10 bytes, fits default BLE MTU.
+  // Filtering and musical decisions happen on UNO Q, not here.
+  uint8_t payload[10];
+  for (int i = 0; i < 5; ++i) {
+    analogRead(FLEX_PINS[i]);
+    delayMicroseconds(100);
+    int raw = analogRead(FLEX_PINS[i]);
+    payload[2 * i] = raw & 0xff;
+    payload[2 * i + 1] = raw >> 8;
+  }
+  adcCharacteristic->setValue(payload, sizeof(payload));
   if (connected.load()) adcCharacteristic->notify();
-  Serial.print(millis());
-  Serial.print(',');
-  Serial.print(raw);
-  Serial.print(',');
-  Serial.println(raw <= 4 || raw >= 4091 ? "INVALID" : "OK");
   delay(20);
 }

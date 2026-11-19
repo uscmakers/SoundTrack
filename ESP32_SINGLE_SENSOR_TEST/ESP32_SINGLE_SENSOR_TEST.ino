@@ -1,3 +1,5 @@
+// SINGLE-SENSOR DIAGNOSTIC ONLY: use GPIO34 on the original ESP32.
+// Active five-sensor BLE sketch: CURRENT_ESP32_FIVE_SENSOR_BLE/.
 // Connect the voltage-divider output to GPIO34.
 const int FLEX_PIN = 34;
 
