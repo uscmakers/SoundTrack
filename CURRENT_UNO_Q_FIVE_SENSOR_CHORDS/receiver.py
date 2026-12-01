@@ -19,13 +19,37 @@ UUID = '732a1001-41c2-4d85-9ad5-28c06f28e391'
 
 
 def decode(data):
-    if len(data) != 10:
-        raise ValueError('Expected 10 bytes. Upload CURRENT_ESP32_FIVE_SENSOR_BLE to ESP32.')
+    if len(data) not in (10, 18):
+        raise ValueError('Expected 10 or 18 bytes. Upload CURRENT_ESP32_FIVE_SENSOR_BLE to ESP32.')
     # Keep the existing ESP32 packet format, but ignore S5 entirely.
-    values = struct.unpack('<5H', data)[:len(PINS)]
+    values = struct.unpack('<5H', data[:10])[:len(PINS)]
     if any(v > 4095 for v in values):
         raise ValueError('ADC outside 0..4095')
+    if len(data) == 18 and (data[10] != 3 or data[11] not in (0, 1)):
+        raise ValueError('Invalid IMU packet version/flags')
     return values
+
+
+class MotionMapper:
+    """Gravity tilt: pitch controls expression, roll controls stereo position."""
+    def __init__(self):
+        self.volume, self.pan = 0.7, 0.0
+
+    def update(self, data):
+        volume, pan = 0.7, 0.0
+        if len(data) == 18 and data[11] == 1:
+            x, y, z = (v / 8192.0 for v in struct.unpack('<3h', data[12:18]))
+            magnitude = math.sqrt(x*x + y*y + z*z)
+            # Reject strong acceleration/free fall; retain the last stable tilt.
+            if not 0.75 <= magnitude <= 1.25:
+                return {'volume': self.volume, 'pan': self.pan}
+            pitch = math.degrees(math.atan2(-x, math.hypot(y, z)))
+            roll = math.degrees(math.atan2(y, z))
+            volume = max(0.0, min(1.0, 0.7 + pitch / 45.0 * 0.7))
+            pan = max(-1.0, min(1.0, roll / 45.0))
+        self.volume += 0.15 * (volume - self.volume)
+        self.pan += 0.15 * (pan - self.pan)
+        return {'volume': round(self.volume, 4), 'pan': round(self.pan, 4)}
 
 
 def validate(config):
@@ -80,10 +104,11 @@ class Mapper:
         return sorted({note for i, active in enumerate(self.active) if active for note in CHORDS[i]})
 
 
-def emit(notes, active=()):
+def emit(notes, active=(), motion=None):
     voices = [{'sensor': i, 'name': NAMES[i], 'notes': list(CHORDS[i])}
               for i in range(len(PINS)) if NAMES[i] in active]
-    print(json.dumps({'v': 2, 'voices': voices}), flush=True)
+    print(json.dumps({'v': 2, 'voices': voices,
+                      **(motion or {'volume': 0.7, 'pan': 0.0})}), flush=True)
 
 
 async def capture(queue, prompt):
@@ -132,16 +157,19 @@ async def run(args):
                     print(f'Saved {args.config}. Calibration complete.')
                     return
                 mapper = Mapper(config)
+                motion = MotionMapper()
                 print('Connected. Bend to play; relax to release.', file=sys.stderr, flush=True)
                 while client.is_connected:
                     try:
-                        values = decode(await asyncio.wait_for(queue.get(), timeout=0.5))
+                        packet = await asyncio.wait_for(queue.get(), timeout=0.5)
+                        values = decode(packet)
                     except asyncio.TimeoutError:
                         mapper = Mapper(config)
                         emit([])
                         continue
                     notes = mapper.update(values)
-                    emit(notes, [NAMES[i] for i, active in enumerate(mapper.active) if active])
+                    emit(notes, [NAMES[i] for i, active in enumerate(mapper.active) if active],
+                         motion.update(packet))
         except (ValueError, struct.error):
             raise
         except Exception as error:

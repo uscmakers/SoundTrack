@@ -2,6 +2,7 @@
 """Mac audio renderer for note states computed on UNO Q and piped over SSH."""
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import selectors
@@ -12,25 +13,23 @@ from play_flex import Synth
 
 
 class ChordSynth(Synth):
-    # Separate base and echo channels for each sensor; skip percussion channel 9.
-    ECHO_CHANNELS = [5, 6, 7, 8, 10]
-
+    """One sustained chord per sensor, with shared IMU expression and pan."""
     def __init__(self, args):
         super().__init__(args)
         self.voices = {}
-        self.voice_echoes = {i: [] for i in range(5)}
-        for channel in list(range(5)) + self.ECHO_CHANNELS:
+        self.controls = None
+        for channel in range(4):
             self.send(f'prog {channel} {self.program}')
-            self.send(f'cc {channel} 91 110')
-            self.send(f'cc {channel} 93 50')
+        self.set_motion(0.7, 0.0)
 
-    def tick(self):
-        super().tick()
-        now = time.monotonic()
-        for sensor, events in self.voice_echoes.items():
-            while events and events[0][0] <= now:
-                _, command = events.pop(0)
-                self.send(command)
+    def set_motion(self, volume, pan):
+        controls = (round(volume * 127), round((pan + 1) * 63.5))
+        if controls == self.controls:
+            return
+        self.controls = controls
+        for channel in range(4):
+            self.send(f'cc {channel} 11 {controls[0]}')
+            self.send(f'cc {channel} 10 {controls[1]}')
 
     def play_voices(self, voices):
         if self.proc and self.proc.poll() is not None:
@@ -38,76 +37,57 @@ class ChordSynth(Synth):
         target = {v['sensor']: tuple(v['notes']) for v in voices}
         if target == self.voices:
             return
-        now = time.monotonic()
-        for sensor in range(5):
+        # MIDI volume has an approximately squared gain response. This gives
+        # approximately 1/sqrt(voice count) amplitude compensation for the mix.
+        level = round(100 / max(1, len(target)) ** 0.25)
+        for sensor in range(4):
+            self.send(f'cc {sensor} 7 {level}')
             old, new = self.voices.get(sensor, ()), target.get(sensor, ())
             if old == new:
                 continue
-            echo = self.ECHO_CHANNELS[sensor]
-            self.voice_echoes[sensor].clear()
             for note in old:
                 self.send(f'noteoff {sensor} {note}')
             self.send(f'cc {sensor} 120 0')
-            self.send(f'cc {echo} 120 0')
             for note in new:
                 self.send(f'noteon {sensor} {note} 65')
-            for repeat, velocity in ((1, 38), (2, 25), (3, 16)):
-                start = now + 0.35 * repeat
-                for note in new:
-                    self.voice_echoes[sensor].append((start, f'noteon {echo} {note} {velocity}'))
-                    self.voice_echoes[sensor].append((start + 0.28, f'noteoff {echo} {note}'))
-            self.voice_echoes[sensor].sort(key=lambda event: event[0])
         self.voices = target
         labels = [f"S{v['sensor'] + 1}: {v.get('name', '')}" for v in voices]
         print('Playing ' + ' + '.join(labels) if voices else 'Silent', flush=True)
 
     def silence(self):
         self.play_voices([])
-        self.play_notes([])
 
     def close(self):
         try:
             if self.proc and self.proc.poll() is None:
-                for channel in list(range(5)) + self.ECHO_CHANNELS:
+                for channel in range(4):
                     self.send(f'cc {channel} 120 0')
         finally:
             super().close()
 
     def play_notes(self, notes):
-        if self.proc and self.proc.poll() is not None:
-            raise RuntimeError('FluidSynth exited; check audio errors above.')
-        target = set(notes)
-        if target == self.active_notes:
-            self.tick()
-            return
-        self.clear_echo()
-        for note in sorted(self.active_notes - target):
-            self.send(f'noteoff 0 {note}')
-        added = target - self.active_notes
-        for note in sorted(added):
-            self.send(f'noteon 0 {note} 65')
-        self.active_notes = target
-        now = time.monotonic()
-        for channel, velocity in ((1, 38), (2, 25), (3, 16)):
-            for note in sorted(added):
-                start = now + 0.35 * channel
-                self.schedule(start, f'noteon {channel} {note} {velocity}')
-                self.schedule(start + 0.28, f'noteoff {channel} {note}')
-        if not target:
-            self.send('cc 0 120 0')
-        print(f'Playing MIDI notes: {sorted(target)}' if target else 'Silent', flush=True)
+        # Legacy v1 input also uses fixed velocity and no echo repeats.
+        self.play_voices([{'sensor': 0, 'notes': notes, 'name': 'Legacy'}] if notes else [])
+
+
+def decode_motion(state):
+    volume, pan = state.get('volume', 0.7), state.get('pan', 0.0)
+    for value, low, high in ((volume, 0, 1), (pan, -1, 1)):
+        if type(value) not in (int, float) or not math.isfinite(value) or not low <= value <= high:
+            raise ValueError('Invalid IMU audio controls')
+    return volume, pan
 
 
 def decode_voices(state):
     voices = state.get('voices')
-    if not isinstance(voices, list) or len(voices) > 5:
+    if not isinstance(voices, list) or len(voices) > 4:
         raise ValueError('Invalid voices')
     seen = set()
     for voice in voices:
         if not isinstance(voice, dict):
             raise ValueError('Invalid voice')
         sensor = voice.get('sensor')
-        if type(sensor) is not int or not 0 <= sensor < 5 or sensor in seen:
+        if type(sensor) is not int or not 0 <= sensor < 4 or sensor in seen:
             raise ValueError('Invalid/duplicate sensor')
         seen.add(sensor)
         decode_state(json.dumps({'v': 1, 'notes': voice.get('notes')}))
@@ -141,7 +121,9 @@ def render(synth, stream):
                     line, buffer = buffer.split(b'\n', 1)
                     state = json.loads(line)
                     if isinstance(state, dict) and state.get('v') == 2:
-                        synth.play_voices(decode_voices(state))
+                        voices = decode_voices(state)
+                        synth.set_motion(*decode_motion(state))
+                        synth.play_voices(voices)
                     else:
                         synth.play_notes(decode_state(line))
                     last_packet = time.monotonic()

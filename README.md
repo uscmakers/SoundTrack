@@ -1,12 +1,12 @@
 # Flex sensor chord instrument
 
-## Current five-sensor setup
+## Current four-chord + IMU setup
 
 | Board | Current code | What it does |
 | --- | --- | --- |
-| ESP32 | [CURRENT_ESP32_FIVE_SENSOR_BLE/CURRENT_ESP32_FIVE_SENSOR_BLE.ino](CURRENT_ESP32_FIVE_SENSOR_BLE/CURRENT_ESP32_FIVE_SENSOR_BLE.ino) | Reads five sensors on GPIO 39, 34, 35, 32, 33 and sends readings over Bluetooth. |
-| Arduino UNO Q | [CURRENT_UNO_Q_FIVE_SENSOR_CHORDS/receiver.py](CURRENT_UNO_Q_FIVE_SENSOR_CHORDS/receiver.py) | Receives Bluetooth data, calibrates and filters each sensor, and selects independent fixed chords. |
-| Mac | [play_chord_stream.py](play_chord_stream.py) | Plays the chord voices with the established Dreamy Pad sound. |
+| ESP32 | [CURRENT_ESP32_FIVE_SENSOR_BLE/CURRENT_ESP32_FIVE_SENSOR_BLE.ino](CURRENT_ESP32_FIVE_SENSOR_BLE/CURRENT_ESP32_FIVE_SENSOR_BLE.ino) | Sends flex readings and MPU6050 tilt data over Bluetooth. |
+| Arduino UNO Q | [CURRENT_UNO_Q_FIVE_SENSOR_CHORDS/receiver.py](CURRENT_UNO_Q_FIVE_SENSOR_CHORDS/receiver.py) | Filters S1–S4 into fixed chords (S5 ignored), and maps tilt to volume and pan. |
+| Mac | [play_chord_stream.py](play_chord_stream.py) | Plays equal-base-level Dreamy Pad chords with shared volume/pan and no echo repeats. |
 
 Follow [FIVE_SENSOR_CHORDS.md](FIVE_SENSOR_CHORDS.md) for upload, calibration,
 and ADB playback commands. The ESP32 code advertises as `FlexFive`; keep the
