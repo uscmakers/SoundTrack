@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""UNO Q Linux: five BLE ADC inputs -> calibrated, filtered chord note states."""
+"""UNO Q Linux: five BLE ADC inputs -> four chord voices (S5 ignored)."""
 import argparse
 import asyncio
 from collections import deque
@@ -11,30 +11,40 @@ import struct
 import sys
 import time
 
-PINS = [39, 34, 35, 32, 33]
+PINS = [39, 34, 35, 32]
 CHORDS = [(48, 52, 55, 59), (57, 60, 64, 67),
-          (53, 57, 60, 64), (55, 59, 62, 64), (50, 53, 57, 60)]
-NAMES = ['Cmaj7', 'Am7', 'Fmaj7', 'G6', 'Dm7']
+          (53, 57, 60, 64), (55, 59, 62, 64)]
+NAMES = ['Cmaj7', 'Am7', 'Fmaj7', 'G6']
 UUID = '732a1001-41c2-4d85-9ad5-28c06f28e391'
 
 
 def decode(data):
     if len(data) != 10:
         raise ValueError('Expected 10 bytes. Upload CURRENT_ESP32_FIVE_SENSOR_BLE to ESP32.')
-    values = struct.unpack('<5H', data)
+    # Keep the existing ESP32 packet format, but ignore S5 entirely.
+    values = struct.unpack('<5H', data)[:len(PINS)]
     if any(v > 4095 for v in values):
         raise ValueError('ADC outside 0..4095')
     return values
 
 
 def validate(config):
+    # Reuse the first four sensors from an existing five-sensor calibration.
+    if config.get('pins') == PINS + [33]:
+        config = dict(config)
+        for key in ('flat', 'bent'):
+            values = config.get(key, [])
+            if not isinstance(values, list) or len(values) != 5:
+                raise ValueError('Legacy calibration requires five endpoints per pose.')
+            config[key] = values[:len(PINS)]
+        config['pins'] = list(PINS)
     if config.get('pins') != PINS:
         raise ValueError('Calibration pin order does not match. Recalibrate.')
     for key in ('flat', 'bent'):
         values = config.get(key, [])
-        if len(values) != 5 or any(type(v) not in (int, float) or not math.isfinite(v)
+        if len(values) != len(PINS) or any(type(v) not in (int, float) or not math.isfinite(v)
                                    or not 0 <= v <= 4095 for v in values):
-            raise ValueError('Calibration requires five finite ADC endpoints per pose.')
+            raise ValueError('Calibration requires four finite ADC endpoints per pose.')
     if any(abs(b - f) < 150 for f, b in zip(config['flat'], config['bent'])):
         raise ValueError('Every sensor needs at least 150 ADC counts of measured travel.')
     if any(not 4 < b < 4091 for b in config['bent']):
@@ -46,11 +56,11 @@ class Mapper:
     def __init__(self, config):
         self.config = validate(config)
         self.history = [deque(maxlen=5) for _ in PINS]
-        self.filtered = [0.] * 5
-        self.active = [False] * 5
+        self.filtered = [0.] * len(PINS)
+        self.active = [False] * len(PINS)
 
     def update(self, values):
-        for i, raw in enumerate(values):
+        for i, raw in enumerate(values[:len(PINS)]):
             flat, bent = self.config['flat'][i], self.config['bent'][i]
             # Accept a rail only when measured as the resting pose.
             valid = (4 < raw < 4091 or (raw >= 4091 and flat >= 4091)
@@ -72,7 +82,7 @@ class Mapper:
 
 def emit(notes, active=()):
     voices = [{'sensor': i, 'name': NAMES[i], 'notes': list(CHORDS[i])}
-              for i in range(5) if NAMES[i] in active]
+              for i in range(len(PINS)) if NAMES[i] in active]
     print(json.dumps({'v': 2, 'voices': voices}), flush=True)
 
 
@@ -86,7 +96,7 @@ async def capture(queue, prompt):
         rows.append(decode(await asyncio.wait_for(queue.get(), timeout=1)))
     if len(rows) < 30:
         raise ValueError('Too few samples; check the Bluetooth connection.')
-    return [statistics.median(row[i] for row in rows) for i in range(5)]
+    return [statistics.median(row[i] for row in rows) for i in range(len(PINS))]
 
 
 async def run(args):
@@ -109,7 +119,7 @@ async def run(args):
 
                 await client.start_notify(UUID, on_data)
                 if args.calibrate:
-                    flat = await capture(queue, 'Keep ALL five sensors FLAT.')
+                    flat = await capture(queue, 'Keep sensors S1–S4 FLAT.')
                     bent = []
                     for i, pin in enumerate(PINS):
                         row = await capture(queue, f'Bend sensor {i + 1} (GPIO{pin}) comfortably.')
