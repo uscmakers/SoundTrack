@@ -13,23 +13,27 @@ from play_flex import Synth
 
 
 class ChordSynth(Synth):
-    """One sustained chord per sensor, with shared IMU expression and pan."""
+    """One sustained chord per sensor, with movement-only volume and a steady tone."""
     def __init__(self, args):
+        args.steady = True
         super().__init__(args)
         self.voices = {}
         self.controls = None
         for channel in range(4):
             self.send(f'prog {channel} {self.program}')
-        self.set_motion(0.7, 0.0)
+            self.send(f'cc {channel} 7 80')
+            self.send(f'cc {channel} 10 64')
+            self.send(f'cc {channel} 91 0')
+            self.send(f'cc {channel} 93 0')
+        self.set_motion(0.55)
 
-    def set_motion(self, volume, pan):
-        controls = (round(volume * 127), round((pan + 1) * 63.5))
+    def set_motion(self, volume):
+        controls = round(volume * 127)
         if controls == self.controls:
             return
         self.controls = controls
         for channel in range(4):
-            self.send(f'cc {channel} 11 {controls[0]}')
-            self.send(f'cc {channel} 10 {controls[1]}')
+            self.send(f'cc {channel} 11 {controls}')
 
     def play_voices(self, voices):
         if self.proc and self.proc.poll() is not None:
@@ -37,11 +41,7 @@ class ChordSynth(Synth):
         target = {v['sensor']: tuple(v['notes']) for v in voices}
         if target == self.voices:
             return
-        # MIDI volume has an approximately squared gain response. This gives
-        # approximately 1/sqrt(voice count) amplitude compensation for the mix.
-        level = round(100 / max(1, len(target)) ** 0.25)
         for sensor in range(4):
-            self.send(f'cc {sensor} 7 {level}')
             old, new = self.voices.get(sensor, ()), target.get(sensor, ())
             if old == new:
                 continue
@@ -71,11 +71,10 @@ class ChordSynth(Synth):
 
 
 def decode_motion(state):
-    volume, pan = state.get('volume', 0.7), state.get('pan', 0.0)
-    for value, low, high in ((volume, 0, 1), (pan, -1, 1)):
-        if type(value) not in (int, float) or not math.isfinite(value) or not low <= value <= high:
-            raise ValueError('Invalid IMU audio controls')
-    return volume, pan
+    volume = state.get('volume', 0.55)
+    if type(volume) not in (int, float) or not math.isfinite(volume) or not 0 <= volume <= 1:
+        raise ValueError('Invalid IMU volume')
+    return volume
 
 
 def decode_voices(state):
@@ -122,7 +121,7 @@ def render(synth, stream):
                     state = json.loads(line)
                     if isinstance(state, dict) and state.get('v') == 2:
                         voices = decode_voices(state)
-                        synth.set_motion(*decode_motion(state))
+                        synth.set_motion(decode_motion(state))
                         synth.play_voices(voices)
                     else:
                         synth.play_notes(decode_state(line))
@@ -138,11 +137,15 @@ def render(synth, stream):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--soundfont', type=Path, default=Path(__file__).parent / 'sounds/141-compleet_bank__synth.sf2')
-    parser.add_argument('--program', type=int, choices=range(128), default=90)
+    parser.add_argument('--soundfont', type=Path, default=Path(__file__).parent / 'sounds/steady_sine.sf2')
+    parser.add_argument('--program', type=int, choices=range(128), default=0)
     parser.add_argument('--audio-driver', default='coreaudio')
+    parser.add_argument('--gain', type=float, default=0.36,
+                        help='Overall audio gain (default: 0.36; previously 0.12)')
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()
+    if not math.isfinite(args.gain) or not 0 < args.gain <= 1:
+        parser.error('--gain must be greater than 0 and at most 1')
     args.notes_only, args.chords, args.scale = False, True, None
     synth = None
     try:

@@ -5,6 +5,7 @@
 #include <BLE2902.h>
 #include <atomic>
 #include <Wire.h>
+#include <math.h>
 
 constexpr int FLEX_PINS[] = {39, 34, 35, 32, 33};
 const char *SERVICE_UUID = "732a1000-41c2-4d85-9ad5-28c06f28e391";
@@ -43,16 +44,24 @@ bool mpuBegin() {
   return false;
 }
 
-bool readAccel(int16_t a[3]) {
+bool readMotion(int16_t a[3], uint16_t &rotation) {
   Wire.beginTransmission(mpuAddr);
   Wire.write(0x3B);
   if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom(mpuAddr, (uint8_t)6) != 6) return false;
-  for (int i = 0; i < 3; ++i) {
+  if (Wire.requestFrom(mpuAddr, (uint8_t)14) != 14) return false;
+  int16_t raw[7];
+  for (int i = 0; i < 7; ++i) {
     uint8_t hi = Wire.read();
     uint8_t lo = Wire.read();
-    a[i] = (int16_t)((uint16_t(hi) << 8) | lo);
+    raw[i] = (int16_t)((uint16_t(hi) << 8) | lo);
   }
+  float speedSquared = 0;
+  for (int i = 0; i < 3; ++i) {
+    a[i] = raw[i];
+    float dps = raw[i + 4] / 65.5f;
+    speedSquared += dps * dps;
+  }
+  rotation = (uint16_t)(sqrtf(speedSquared) * 10.0f);
   return true;
 }
 
@@ -70,7 +79,7 @@ void setup() {
   Wire.setClock(400000);
   Wire.setTimeOut(20);
   imuReady = mpuBegin();
-  if (!imuReady) Serial.println("MPU6050 missing; fixed volume and center pan until connected.");
+  if (!imuReady) Serial.println("MPU6050 missing; fixed volume until connected.");
   for (int pin : FLEX_PINS) {
     pinMode(pin, INPUT);
     analogSetPinAttenuation(pin, ADC_11db);
@@ -95,10 +104,10 @@ void loop() {
     delay(300);
     BLEDevice::startAdvertising();
   }
-  // 18 bytes, within default BLE MTU: five ADC uint16s, version=3,
-  // IMU-valid flag, then three signed little-endian accelerometer values.
+  // 20 bytes, within default BLE MTU: five ADC uint16s, version=4,
+  // validity, three accel int16s, and rotation magnitude uint16 (0.1 deg/s).
   // S5 stays in the wire format for compatibility; the receiver ignores it.
-  uint8_t payload[18] = {};
+  uint8_t payload[20] = {};
   for (int i = 0; i < 5; ++i) {
     analogRead(FLEX_PINS[i]);
     delayMicroseconds(100);
@@ -111,17 +120,20 @@ void loop() {
     imuReady = mpuBegin();
   }
   int16_t accel[3] = {};
-  if (imuReady && !readAccel(accel)) {
+  uint16_t rotation = 0;
+  if (imuReady && !readMotion(accel, rotation)) {
     imuReady = false;
     Serial.println("MPU6050 read failed; retrying.");
   }
-  payload[10] = 3;
+  payload[10] = 4;
   payload[11] = imuReady ? 1 : 0;
   for (int i = 0; i < 3; ++i) {
     uint16_t value = (uint16_t)accel[i];
     payload[12 + 2 * i] = value & 0xff;
     payload[13 + 2 * i] = value >> 8;
   }
+  payload[18] = rotation & 0xff;
+  payload[19] = rotation >> 8;
   adcCharacteristic->setValue(payload, sizeof(payload));
   if (connected.load()) adcCharacteristic->notify();
   delay(20);

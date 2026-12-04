@@ -15,8 +15,8 @@ r = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(r)
 
 
-def packet(accel=(0, 0, 8192), valid=1, flex=(1000,)*5):
-    return struct.pack('<5HBB3h', *flex, 3, valid, *accel)
+def packet(accel=(0, 0, 8192), valid=1, flex=(1000,)*5, rotation=0):
+    return struct.pack('<5HBB3hH', *flex, 4, valid, *accel, rotation)
 
 
 class InstrumentTests(unittest.TestCase):
@@ -32,32 +32,45 @@ class InstrumentTests(unittest.TestCase):
             notes = mapper.update(r.decode(packet()))
         self.assertEqual(notes, [])
 
-    def test_tilt_and_fallback(self):
+    def test_movement_not_orientation_and_fallback(self):
         motion = r.MotionMapper()
-        for _ in range(100):
-            state = motion.update(packet((-5793, 0, 5793)))
-        self.assertAlmostEqual(state['volume'], 1, places=3)
-        for _ in range(100):
-            state = motion.update(packet((0, -5793, 5793)))
-        self.assertAlmostEqual(state['pan'], -1, places=3)
-        for _ in range(100):
-            state = motion.update(packet(valid=0))
-        self.assertAlmostEqual(state['pan'], 0, places=3)
-        self.assertAlmostEqual(state['volume'], .7, places=3)
-        for _ in range(100):
-            state = motion.update(packet((5793, 0, 5793)))
-        self.assertAlmostEqual(state['volume'], 0, places=3)
+        now = 0
+        def feed(data, count=150):
+            nonlocal now
+            for _ in range(count):
+                now += .02
+                state = motion.update(data, now=now)
+            return state
+        with contextlib.redirect_stderr(io.StringIO()):
+            for pose in ((0,0,8192), (8192,0,0), (0,-8192,0), (0,0,-8192)):
+                self.assertAlmostEqual(feed(packet(pose))['volume'], .55, places=3)
+            self.assertGreater(feed(packet(rotation=1260))['volume'], .99)
+            self.assertAlmostEqual(feed(packet())['volume'], .55, places=3)
+            self.assertGreater(feed(packet((0,0,14000)))['volume'], .99)
+            self.assertAlmostEqual(feed(packet(valid=0))['volume'], .55, places=3)
+            self.assertNotIn('pan', feed(packet()))
+
+    def test_bend_depth_does_not_change_any_chord(self):
+        config = {'pins': r.PINS, 'flat': [1000]*4, 'bent': [2000]*4}
+        for sensor in range(4):
+            mapper = r.Mapper(config)
+            for bend in (1250, 1500, 1750, 2000, 1400):
+                values = [1000]*4
+                values[sensor] = bend
+                for _ in range(30):
+                    notes = mapper.update(values)
+                self.assertEqual(notes, sorted(r.CHORDS[sensor]))
 
     def test_validation(self):
         for raw in (b'', packet()[:17], packet()[:10] + bytes([9, 1]) + packet()[12:]):
             with self.assertRaises(ValueError):
                 r.decode(raw)
-        for state in ({'volume': float('nan')}, {'pan': 2}, {'volume': True}):
+        for state in ({'volume': float('nan')}, {'volume': 2}, {'volume': True}):
             with self.assertRaises(ValueError):
                 player.decode_motion(state)
 
     def test_held_chord_controls_no_retrigger_or_echo(self):
-        args = SimpleNamespace(notes_only=False, chords=True, program=90, scale=None, dry_run=True)
+        args = SimpleNamespace(notes_only=False, chords=True, program=0, scale=None, dry_run=True)
         synth = player.ChordSynth(args)
         commands = []
         synth.send = commands.append
@@ -66,11 +79,11 @@ class InstrumentTests(unittest.TestCase):
             synth.play_voices(voice)
             self.assertEqual(len([c for c in commands if c.startswith('noteon')]), 4)
             commands.clear()
-            synth.set_motion(.3, -1)
+            synth.set_motion(.3)
             synth.play_voices(voice)
             synth.tick()
             self.assertFalse(any(c.startswith('noteon') for c in commands))
-            self.assertIn('cc 0 10 0', commands)
+            self.assertFalse(any(' 10 ' in c for c in commands))
             self.assertIn('cc 0 11 38', commands)
             synth.silence()
             self.assertEqual(synth.voices, {})

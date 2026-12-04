@@ -137,8 +137,11 @@ class Synth:
                 raise ValueError('FluidSynth not found on PATH.')
             if not args.soundfont or not Path(args.soundfont).is_file():
                 raise ValueError('Pass --soundfont with an existing General MIDI .sf2 file.')
-            command = [executable, '-n', '-g', '0.12' if self.chords else '0.5']
-            if self.chords:
+            gain = getattr(args, 'gain', 0.12 if self.chords else 0.5)
+            command = [executable, '-n', '-g', str(gain)]
+            if getattr(args, 'steady', False):
+                command += ['-R', '0', '-C', '0']
+            elif self.chords:
                 command += ['-R', '1', '-C', '1',
                             '-o', 'synth.reverb.room-size=0.8',
                             '-o', 'synth.reverb.damp=0.35',

@@ -19,37 +19,57 @@ UUID = '732a1001-41c2-4d85-9ad5-28c06f28e391'
 
 
 def decode(data):
-    if len(data) not in (10, 18):
-        raise ValueError('Expected 10 or 18 bytes. Upload CURRENT_ESP32_FIVE_SENSOR_BLE to ESP32.')
+    if len(data) not in (10, 18, 20):
+        raise ValueError('Expected 10, 18 or 20 bytes. Upload CURRENT_ESP32_FIVE_SENSOR_BLE to ESP32.')
     # Keep the existing ESP32 packet format, but ignore S5 entirely.
     values = struct.unpack('<5H', data[:10])[:len(PINS)]
     if any(v > 4095 for v in values):
         raise ValueError('ADC outside 0..4095')
-    if len(data) == 18 and (data[10] != 3 or data[11] not in (0, 1)):
+    if len(data) != 10 and (data[10] != {18: 3, 20: 4}[len(data)] or data[11] not in (0, 1)):
         raise ValueError('Invalid IMU packet version/flags')
     return values
 
 
 class MotionMapper:
-    """Gravity tilt: pitch controls expression, roll controls stereo position."""
-    def __init__(self):
-        self.volume, self.pan = 0.7, 0.0
+    """Movement raises volume; stillness at any angle returns to base volume."""
+    BASE_VOLUME = 0.55
 
-    def update(self, data):
-        volume, pan = 0.7, 0.0
-        if len(data) == 18 and data[11] == 1:
-            x, y, z = (v / 8192.0 for v in struct.unpack('<3h', data[12:18]))
-            magnitude = math.sqrt(x*x + y*y + z*z)
-            # Reject strong acceleration/free fall; retain the last stable tilt.
-            if not 0.75 <= magnitude <= 1.25:
-                return {'volume': self.volume, 'pan': self.pan}
-            pitch = math.degrees(math.atan2(-x, math.hypot(y, z)))
-            roll = math.degrees(math.atan2(y, z))
-            volume = max(0.0, min(1.0, 0.7 + pitch / 45.0 * 0.7))
-            pan = max(-1.0, min(1.0, roll / 45.0))
-        self.volume += 0.15 * (volume - self.volume)
-        self.pan += 0.15 * (pan - self.pan)
-        return {'volume': round(self.volume, 4), 'pan': round(self.pan, 4)}
+    def __init__(self):
+        self.volume = self.BASE_VOLUME
+        self.status = None
+        self.last_monitor = 0.0
+        self.last_update = None
+
+    def update(self, data, monitor=False, now=None):
+        now = time.monotonic() if now is None else now
+        dt = 0.02 if self.last_update is None else max(0.001, min(0.5, now - self.last_update))
+        self.last_update = now
+        strength = 0.0
+        if len(data) == 10:
+            status = 'No IMU data: upload the updated ESP32 sketch.'
+        elif data[11] == 0:
+            status = 'IMU unavailable: check ESP32 Serial Monitor and MPU6050 wiring.'
+        else:
+            status = ('IMU connected: movement controls volume.' if len(data) == 20 else
+                      'Older IMU firmware: acceleration only; upload new sketch for rotation sensing.')
+            accel = struct.unpack('<3h', data[12:18])
+            magnitude = math.sqrt(sum((v / 8192.0)**2 for v in accel))
+            # Magnitude is independent of orientation. Do not use tilt angles.
+            acceleration = max(0.0, abs(magnitude - 1.0) - 0.06) / 0.5
+            rotation = (struct.unpack('<H', data[18:20])[0] / 10.0 if len(data) == 20 else 0.0)
+            turning = max(0.0, rotation - 6.0) / 120.0
+            strength = min(1.0, max(acceleration, turning))
+        target = self.BASE_VOLUME + (1.0 - self.BASE_VOLUME) * strength
+        # Fast response while moving; short fade back after stopping.
+        tau = 0.06 if target > self.volume else 0.25
+        self.volume += (1.0 - math.exp(-dt / tau)) * (target - self.volume)
+        if status != self.status:
+            print(status, file=sys.stderr, flush=True)
+            self.status = status
+        if monitor and now - self.last_monitor >= 1.0:
+            print(f'IMU movement={strength:.2f} volume={self.volume:.2f}', file=sys.stderr, flush=True)
+            self.last_monitor = now
+        return {'volume': round(self.volume, 4)}
 
 
 def validate(config):
@@ -108,7 +128,7 @@ def emit(notes, active=(), motion=None):
     voices = [{'sensor': i, 'name': NAMES[i], 'notes': list(CHORDS[i])}
               for i in range(len(PINS)) if NAMES[i] in active]
     print(json.dumps({'v': 2, 'voices': voices,
-                      **(motion or {'volume': 0.7, 'pan': 0.0})}), flush=True)
+                      **(motion or {'volume': MotionMapper.BASE_VOLUME})}), flush=True)
 
 
 async def capture(queue, prompt):
@@ -169,7 +189,7 @@ async def run(args):
                         continue
                     notes = mapper.update(values)
                     emit(notes, [NAMES[i] for i, active in enumerate(mapper.active) if active],
-                         motion.update(packet))
+                         motion.update(packet, args.monitor_imu))
         except (ValueError, struct.error):
             raise
         except Exception as error:
@@ -183,6 +203,7 @@ async def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--monitor-imu', action='store_true', help='Print movement and volume once per second')
     parser.add_argument('--calibrate', action='store_true')
     parser.add_argument('--config', type=Path, default=Path(__file__).with_name('calibration.json'))
     parser.add_argument('--address', help='Optional ESP32 BLE address if multiple FlexFive devices exist')
